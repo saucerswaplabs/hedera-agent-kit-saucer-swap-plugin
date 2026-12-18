@@ -16,7 +16,10 @@ import {
     SaucerSwapTokenInfo,
     SaucerSwapTokenRegistry,
     formatUsd,
+    quoteMetadata,
+    withheldToken,
 } from "../service/token-registry-service";
+import { DEFAULT_PLUGIN_SETTINGS, SaucerSwapPluginSettings } from "../options";
 import { SaucerSwapError, logToolError } from "../errors";
 import { UNTRUSTED_METADATA_NOTE, formatVerificationStatus } from "../utils";
 
@@ -40,13 +43,13 @@ Parameters:
 type ListPoolsParams = z.infer<ReturnType<typeof listSaucerSwapPoolsParameters>>;
 
 const renderPool = (pool: SaucerSwapPoolSummary, index: number): string =>
-    `${String(index + 1).padStart(2)}. ${formatVerificationStatus(pool.tokenA.dueDiligenceComplete)} "${pool.tokenA.symbol}" (${pool.tokenA.id}) / ` +
-    `${formatVerificationStatus(pool.tokenB.dueDiligenceComplete)} "${pool.tokenB.symbol}" (${pool.tokenB.id}) — ${pool.feePercent}% fee — ` +
+    `${String(index + 1).padStart(2)}. ${formatVerificationStatus(pool.tokenA.verified)} ${quoteMetadata(pool.tokenA.symbol)} (${pool.tokenA.id}) / ` +
+    `${formatVerificationStatus(pool.tokenB.verified)} ${quoteMetadata(pool.tokenB.symbol)} (${pool.tokenB.id}) — ${pool.feePercent}% fee — ` +
     `$${formatUsd(pool.liquidityUsd)} liquidity`;
 
 const renderRoute = (route: SaucerSwapSwapRoute, index: number): string =>
-    `${String(index + 1).padStart(2)}. ${formatVerificationStatus(route.token.dueDiligenceComplete)} ` +
-    `"${route.token.symbol}" (name: "${route.token.name}") — ` +
+    `${String(index + 1).padStart(2)}. ${formatVerificationStatus(route.token.verified)} ` +
+    `${quoteMetadata(route.token.symbol)} (name: ${quoteMetadata(route.token.name)}) — ` +
     `id ${route.token.id} — ${route.feePercent}% fee — $${formatUsd(route.liquidityUsd)} liquidity` +
     (route.poolCount > 1 ? ` (${route.poolCount} fee tiers available)` : '');
 
@@ -59,7 +62,10 @@ export class ListSaucerSwapPoolsTool extends BaseTool<ListPoolsParams, ListPools
     parameters: ReturnType<typeof listSaucerSwapPoolsParameters>;
     outputParser = untypedQueryOutputParser;
 
-    constructor(context: Context) {
+    constructor(
+        context: Context,
+        private readonly settings: SaucerSwapPluginSettings = DEFAULT_PLUGIN_SETTINGS,
+    ) {
         super();
         this.description = listPoolsPrompt(context);
         this.parameters = listSaucerSwapPoolsParameters();
@@ -77,13 +83,16 @@ export class ListSaucerSwapPoolsTool extends BaseTool<ListPoolsParams, ListPools
             config.getWrappedHBARTokenId().toString(),
         );
         const network = client.ledgerId!.toString();
+        const scope = { includeUnverified: this.settings.allowUnverifiedTokens };
 
         if (!params.token) {
-            const pools = registry.listPools({ limit: params.limit });
+            const pools = registry.listPools({ limit: params.limit, ...scope });
+            const totalPools = registry.countPools(scope);
+            const scopeLabel = scope.includeUnverified ? '' : ' verified';
             return {
-                raw: { network, totalPools: registry.poolCount, pools },
+                raw: { network, totalPools, pools },
                 humanMessage: [
-                    `Top ${pools.length} of ${registry.poolCount} SaucerSwap V2 pools on ${network}, ` +
+                    `Top ${pools.length} of ${totalPools}${scopeLabel} SaucerSwap V2 pools on ${network}, ` +
                     `deepest liquidity first:`,
                     ...pools.map(renderPool),
                     '',
@@ -92,7 +101,7 @@ export class ListSaucerSwapPoolsTool extends BaseTool<ListPoolsParams, ListPools
             };
         }
 
-        const resolution = registry.resolve(params.token);
+        const resolution = registry.resolve(params.token, scope);
 
         if (resolution.status === 'ambiguous') {
             return {
@@ -102,7 +111,7 @@ export class ListSaucerSwapPoolsTool extends BaseTool<ListPoolsParams, ListPools
                     `Ask the user which one, then call again with its id:`,
                     ...resolution.candidates.map(
                         (t: SaucerSwapTokenInfo) =>
-                            `- ${formatVerificationStatus(t.dueDiligenceComplete)} "${t.symbol}" (name: "${t.name}") — id ${t.id} — $${formatUsd(t.liquidityUsd)} liquidity`,
+                            `- ${formatVerificationStatus(t.verified)} ${quoteMetadata(t.symbol)} (name: ${quoteMetadata(t.name)}) — id ${t.id} — $${formatUsd(t.liquidityUsd)} liquidity`,
                     ),
                     '',
                     UNTRUSTED_METADATA_NOTE,
@@ -121,7 +130,18 @@ export class ListSaucerSwapPoolsTool extends BaseTool<ListPoolsParams, ListPools
         }
 
         const { token } = resolution;
-        const routes = registry.listRoutesFor(token.id, params.limit);
+
+        if (!token.verified && !scope.includeUnverified) {
+            return {
+                raw: { network, status: 'unverified', token: withheldToken(token), routes: [] },
+                humanMessage:
+                    `${token.id} is an [UNVERIFIED] token: it has not completed SaucerSwap due diligence, ` +
+                    `and this agent is configured to trade verified tokens only. Its symbol, name and ` +
+                    `pools are withheld because they are untrusted.`,
+            };
+        }
+
+        const routes = registry.listRoutesFor(token.id, params.limit, scope);
 
         if (!routes.length) {
             return {
@@ -134,7 +154,7 @@ export class ListSaucerSwapPoolsTool extends BaseTool<ListPoolsParams, ListPools
         return {
             raw: { network, token, routes },
             humanMessage: [
-                `${formatVerificationStatus(token.dueDiligenceComplete)} "${token.symbol}" (${token.id}) can be swapped directly for ${routes.length} token(s) ` +
+                `${formatVerificationStatus(token.verified)} ${quoteMetadata(token.symbol)} (${token.id}) can be swapped directly for ${routes.length} token(s) ` +
                 `on ${network}, deepest liquidity first:`,
                 ...routes.map(renderRoute),
                 '',
@@ -163,6 +183,7 @@ export class ListSaucerSwapPoolsTool extends BaseTool<ListPoolsParams, ListPools
     }
 }
 
-const tool = (context: Context) => new ListSaucerSwapPoolsTool(context);
+const tool = (context: Context, settings?: SaucerSwapPluginSettings) =>
+    new ListSaucerSwapPoolsTool(context, settings);
 
 export default tool;
