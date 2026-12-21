@@ -5,7 +5,7 @@ import {
   SaucerSwapV2PoolToken,
 } from "./saucer-swap-rest-pools-service.interface";
 import { PoolFinderService } from "./pool-finder-service";
-import { AmbiguousTokenError, TokenNotFoundError } from "../errors";
+import { AmbiguousTokenError, TokenNotFoundError, UnverifiedTokenError } from "../errors";
 import { SAUCER_SWAP_CONFIG } from "../constants";
 import {
   feeTierToPercent,
@@ -30,8 +30,18 @@ export type SaucerSwapTokenInfo = {
   /** How many V2 pools contain the token. */
   poolCount: number;
   dueDiligenceComplete: boolean;
+  /**
+   * Whether the token may be traded by default: it completed SaucerSwap due diligence
+   * or it is the configured WHBAR. The only trustworthy signal about a token besides its id.
+   */
+  verified: boolean;
   isFeeOnTransferToken: boolean;
 };
+
+/** Whether results may include tokens that have not completed SaucerSwap due diligence. */
+export type VerificationScope = { includeUnverified?: boolean };
+
+type PoolSide = { id: string; symbol: string; decimals: number; dueDiligenceComplete: boolean; verified: boolean };
 
 export type SaucerSwapPoolSummary = {
   poolId: number;
@@ -39,8 +49,8 @@ export type SaucerSwapPoolSummary = {
   /** Fee tier in hundredths of a bip: 500 = 0.05 %, 3000 = 0.3 %. */
   fee: number;
   feePercent: number;
-  tokenA: { id: string; symbol: string; decimals: number; dueDiligenceComplete: boolean };
-  tokenB: { id: string; symbol: string; decimals: number; dueDiligenceComplete: boolean };
+  tokenA: PoolSide;
+  tokenB: PoolSide;
   liquidityUsd: number;
 };
 
@@ -132,6 +142,7 @@ export class SaucerSwapTokenRegistry {
             liquidityUsd: sideLiquidityUsd,
             poolCount: 1,
             dueDiligenceComplete: Boolean(token.dueDiligenceComplete),
+            verified: Boolean(token.dueDiligenceComplete) || token.id === wrappedHbarTokenId,
             isFeeOnTransferToken: Boolean(token.isFeeOnTransferToken),
           });
         }
@@ -159,7 +170,7 @@ export class SaucerSwapTokenRegistry {
 
   /** Whether a token has completed SaucerSwap due diligence (or is the configured WHBAR). */
   isVerifiedToken(token: SaucerSwapTokenInfo): boolean {
-    return token.dueDiligenceComplete || this.isWrappedHbar(token.id);
+    return token.verified;
   }
 
   getById(tokenId: string): SaucerSwapTokenInfo | undefined {
@@ -194,23 +205,50 @@ export class SaucerSwapTokenRegistry {
     return filtered.slice(0, clampLimit(options.limit));
   }
 
-  /** V2 pools ranked by USD depth, optionally only those holding `tokenId`. */
-  listPools(options: { limit?: number; tokenId?: string } = {}): SaucerSwapPoolSummary[] {
+  /**
+   * V2 pools ranked by USD depth, optionally only those holding `tokenId`. Pools
+   * with an unverified side are left out unless `includeUnverified` is true:
+   * pool creation is permissionless, so their symbols are attacker-controlled text.
+   */
+  listPools(
+    options: { limit?: number; tokenId?: string } & VerificationScope = {},
+  ): SaucerSwapPoolSummary[] {
     const { tokenId } = options;
-    return this.rawPools
+    return this.poolsInScope(options)
       .filter(p => !tokenId || p.tokenA.id === tokenId || p.tokenB.id === tokenId)
       .map(p => this.summarisePool(p))
       .sort((a, b) => b.liquidityUsd - a.liquidityUsd)
       .slice(0, clampLimit(options.limit));
   }
 
+  /** How many pools {@link listPools} can draw from. */
+  countPools(scope: VerificationScope = {}): number {
+    return this.poolsInScope(scope).length;
+  }
+
+  private poolsInScope(scope: VerificationScope): SaucerSwapV2CompactPool[] {
+    if (scope.includeUnverified) return this.rawPools;
+    return this.rawPools.filter(
+      p => this.isVerifiedId(p.tokenA.id) && this.isVerifiedId(p.tokenB.id),
+    );
+  }
+
+  private isVerifiedId(tokenId: string): boolean {
+    return Boolean(this.tokensById.get(tokenId)?.verified);
+  }
+
   /**
    * What `tokenId` can be swapped for in a single hop, deepest route first.
    *
    * SaucerSwap V2 can list the same pair at several fee tiers; each counterpart
-   * appears once here, carrying the fee of its deepest pool.
+   * appears once here, carrying the fee of its deepest pool. Unverified
+   * counterparts are left out unless `includeUnverified` is true.
    */
-  listRoutesFor(tokenId: string, limit?: number): SaucerSwapSwapRoute[] {
+  listRoutesFor(
+    tokenId: string,
+    limit?: number,
+    scope: VerificationScope = {},
+  ): SaucerSwapSwapRoute[] {
     const routes = new Map<string, SaucerSwapSwapRoute>();
 
     for (const pool of this.rawPools) {
@@ -222,6 +260,7 @@ export class SaucerSwapTokenRegistry {
 
       const counterpart = this.tokensById.get(counterpartId);
       if (!counterpart) continue;
+      if (!counterpart.verified && !scope.includeUnverified) continue;
 
       const liquidityUsd = poolLiquidityUsd(pool);
       const known = routes.get(counterpartId);
@@ -276,7 +315,9 @@ export class SaucerSwapTokenRegistry {
       if (whbar) return { status: 'resolved', token: whbar };
     }
 
-    const needle = raw.toLowerCase();
+    // Stored symbols and names went through the sanitiser (e.g. "USDC[hts]" is
+    // stored as "USDC(hts)"), so the query must too or it can never match.
+    const needle = sanitizeTokenMetadata(raw, Number.MAX_SAFE_INTEGER).toLowerCase();
     const tiers: Array<(token: SaucerSwapTokenInfo) => boolean> = [
       t => t.symbol.toLowerCase() === needle,
       t => t.name.toLowerCase() === needle,
@@ -300,12 +341,23 @@ export class SaucerSwapTokenRegistry {
 
   /**
    * {@link resolve}, but raises the error the agent should relay to the user.
+   * This is the gate for quotes and swaps, so it also refuses an unverified token
+   * named by explicit id unless `allowUnverified` is true: an id copied out of an
+   * injected token name is exactly how such a token gets traded.
    *
    * @param role - which parameter is being resolved, e.g. "tokenIn"
+   * @throws {UnverifiedTokenError} when the match is unverified and not allowed
    */
-  resolveOrThrow(query: string, role?: string): SaucerSwapTokenInfo {
-    const resolution = this.resolve(query);
+  resolveOrThrow(
+    query: string,
+    role?: string,
+    options: { allowUnverified?: boolean } = {},
+  ): SaucerSwapTokenInfo {
+    const resolution = this.resolve(query, { includeUnverified: options.allowUnverified });
     if (resolution.status === 'resolved') {
+      if (!resolution.token.verified && !options.allowUnverified) {
+        throw new UnverifiedTokenError(resolution.token.id, role);
+      }
       return resolution.token;
     }
     if (resolution.status === 'ambiguous') {
@@ -345,12 +397,14 @@ export class SaucerSwapTokenRegistry {
         symbol: sanitizeTokenMetadata(pool.tokenA.symbol, SAUCER_SWAP_CONFIG.MAX_TOKEN_SYMBOL_LENGTH),
         decimals: pool.tokenA.decimals,
         dueDiligenceComplete: Boolean(pool.tokenA.dueDiligenceComplete),
+        verified: this.isVerifiedId(pool.tokenA.id),
       },
       tokenB: {
         id: pool.tokenB.id,
         symbol: sanitizeTokenMetadata(pool.tokenB.symbol, SAUCER_SWAP_CONFIG.MAX_TOKEN_SYMBOL_LENGTH),
         decimals: pool.tokenB.decimals,
         dueDiligenceComplete: Boolean(pool.tokenB.dueDiligenceComplete),
+        verified: this.isVerifiedId(pool.tokenB.id),
       },
       liquidityUsd: poolLiquidityUsd(pool),
     };
@@ -399,9 +453,26 @@ export class SaucerSwapTokenRegistry {
   }
 }
 
+/**
+ * What tool output may say about an unverified token the operator has not allowed:
+ * its id and that it is unverified. Its symbol and name are attacker-chosen text.
+ */
+export const withheldToken = (token: SaucerSwapTokenInfo) => ({
+  id: token.id,
+  verified: false as const,
+  note: 'Unverified token: symbol and name withheld.',
+});
+
+/**
+ * Renders untrusted token text as a JSON string literal. The sanitiser already
+ * removes `"`, so this is defence in depth: whatever slips through stays escaped
+ * inside one pair of quotes.
+ */
+export const quoteMetadata = (value: string): string => JSON.stringify(value);
+
 /** Compact one-line token description used in tool output and error messages. */
 export const describeToken = (token: SaucerSwapTokenInfo): string =>
-  `${formatVerificationStatus(token.dueDiligenceComplete)} "${token.symbol}" (name: "${token.name}") — ` +
+  `${formatVerificationStatus(token.verified)} ${quoteMetadata(token.symbol)} (name: ${quoteMetadata(token.name)}) — ` +
   `id ${token.id} — ${token.decimals} decimals — ` +
   `$${formatUsd(token.liquidityUsd)} liquidity in ${token.poolCount} pool(s)`;
 

@@ -3,12 +3,19 @@ import { getSwapQuoteV2Parameters, getSwapQuoteV2ParametersNormalised, swapV2Par
 import { Client } from "@hiero-ledger/sdk";
 import { ethers } from "ethers";
 import z from 'zod';
-import { calculateSlippageBounds, feeTierToPercent, toBaseUnitBigInt, toSafeExactNumber } from "./utils";
+import {
+    calculateSlippageBounds,
+    feeTierToPercent,
+    formatTokenAmount,
+    toBaseUnitBigInt,
+    toSafeExactNumber,
+} from "./utils";
 import SwapRouterAbi from './abi/SwapRouter.json'
 import { SaucerSwapV2ConfigService } from "./service/saucer-swap-v2-config-service";
 import { SaucerSwapV2QueryService } from "./service/saucer-swap-v2-query-service.interface";
 import { buildEncodedPath } from "./utils/swap-path";
 import { SAUCER_SWAP_CONFIG } from "./constants";
+import { DEFAULT_PLUGIN_SETTINGS, SaucerSwapPluginSettings, defaultSlippageBps } from "./options";
 import {
     SaucerSwapTokenInfo,
     SaucerSwapTokenRegistry,
@@ -29,7 +36,12 @@ export type ResolvedSwapV2Context = {
     feePercent: number;
     /** Quoted output in the output token's base units before slippage. */
     quotedAmountOutBase: bigint;
-    /** Minimum acceptable output in the output token's base units after slippage. */
+    /** The minimum the user approved, in the output token's base units. */
+    userAmountOutMinimumBase: bigint;
+    /**
+     * Minimum output encoded in the transaction: the stricter of the user's minimum
+     * and the live quote less the slippage tolerance. Always positive.
+     */
     amountOutMinimumBase: bigint;
     /** Slippage tolerance applied, in basis points. */
     slippageToleranceBps: number;
@@ -68,14 +80,18 @@ export default class SaucerSwapV2ParameterNormaliser {
      *
      * @throws {AmbiguousTokenError} when a symbol or name matches several tokens
      * @throws {TokenNotFoundError} when nothing tradable matches
+     * @throws {UnverifiedTokenError} when either token is unverified and the operator
+     * has not set `allowUnverifiedTokens`
      */
     private static resolveTokenPair(
         tokenIn: string,
         tokenOut: string,
         registry: SaucerSwapTokenRegistry,
+        settings: SaucerSwapPluginSettings,
     ): { tokenIn: SaucerSwapTokenInfo; tokenOut: SaucerSwapTokenInfo } {
-        const resolvedIn = registry.resolveOrThrow(tokenIn, 'tokenIn');
-        const resolvedOut = registry.resolveOrThrow(tokenOut, 'tokenOut');
+        const options = { allowUnverified: settings.allowUnverifiedTokens };
+        const resolvedIn = registry.resolveOrThrow(tokenIn, 'tokenIn', options);
+        const resolvedOut = registry.resolveOrThrow(tokenOut, 'tokenOut', options);
 
         if (resolvedIn.id === resolvedOut.id) {
             throw new SaucerSwapError(
@@ -107,10 +123,59 @@ export default class SaucerSwapV2ParameterNormaliser {
         );
     }
 
+    /**
+     * Converts the user's approved minimum to base units exactly. A minimum is never
+     * rounded down: that would quietly weaken the limit the user agreed to.
+     */
+    private static normaliseMinimumOutput(amount: string, tokenOut: SaucerSwapTokenInfo): bigint {
+        const decimals = tokenOut.decimals;
+        if (!Number.isSafeInteger(decimals) || decimals < 0 || decimals > 255) {
+            throw new SaucerSwapError('Output token decimals are invalid', 'INVALID_MINIMUM_OUTPUT');
+        }
+        const [whole, fraction = ''] = amount.split('.');
+        // Extra trailing zeros do not change the value; any nonzero discarded digit does.
+        if (/[1-9]/.test(fraction.slice(decimals))) {
+            throw new SaucerSwapError(
+                `Minimum output ${amount} cannot be represented exactly: ${tokenOut.symbol} has ` +
+                `${decimals} decimals. Ask the user for a representable minimum; do not round it down.`,
+                'INVALID_MINIMUM_OUTPUT',
+            );
+        }
+        const baseUnits = BigInt(whole + fraction.slice(0, decimals).padEnd(decimals, '0'));
+        if (baseUnits <= 0n || baseUnits > (1n << 256n) - 1n) {
+            throw new SaucerSwapError(
+                'Minimum output must be a positive uint256 amount in output-token base units',
+                'INVALID_MINIMUM_OUTPUT',
+            );
+        }
+        return baseUnits;
+    }
+
+    /**
+     * The live quote is the sanity check on the user's minimum. If it is already
+     * below what the user approved, the price moved or the pool was drained since
+     * the user saw a quote, and the swap would revert on chain anyway.
+     */
+    private static assertQuoteMeetsMinimum(
+        quotedAmountOut: bigint,
+        userAmountOutMinimum: bigint,
+        tokenOut: SaucerSwapTokenInfo,
+    ): void {
+        if (quotedAmountOut >= userAmountOutMinimum && quotedAmountOut > 0n) return;
+        throw new SaucerSwapError(
+            `The pool now quotes ${formatTokenAmount(quotedAmountOut, tokenOut.decimals)} ` +
+            `${tokenOut.symbol} (${tokenOut.id}), below the approved minimum of ` +
+            `${formatTokenAmount(userAmountOutMinimum, tokenOut.decimals)}. Nothing was sent. ` +
+            `Show the user the new quote and ask before swapping again; do not lower the minimum yourself.`,
+            'QUOTE_BELOW_MINIMUM',
+        );
+    }
+
     static async normaliseGetSwapQuoteV2Params(
         params: z.infer<ReturnType<typeof getSwapQuoteV2Parameters>>,
         context: Context,
         registry: SaucerSwapTokenRegistry,
+        settings: SaucerSwapPluginSettings = DEFAULT_PLUGIN_SETTINGS,
     ) : Promise<z.infer<ReturnType<typeof getSwapQuoteV2ParametersNormalised>>> {
         const parsedParams: z.infer<ReturnType<typeof getSwapQuoteV2Parameters>> =
         this.parseParamsWithSchema(params, getSwapQuoteV2Parameters, context);
@@ -122,6 +187,7 @@ export default class SaucerSwapV2ParameterNormaliser {
             parsedParams.tokenIn,
             parsedParams.tokenOut,
             registry,
+            settings,
         );
 
         const pool = registry.findPoolForTokens(tokenIn.id, tokenOut.id);
@@ -154,9 +220,10 @@ export default class SaucerSwapV2ParameterNormaliser {
         mirrorNode: IHederaMirrornodeService,
         client: Client,
         queryService: SaucerSwapV2QueryService,
+        settings: SaucerSwapPluginSettings = DEFAULT_PLUGIN_SETTINGS,
     ) : Promise<NormalisedSwapV2Params> {
         const parsedParams: z.infer<ReturnType<typeof swapV2Parameters>> =
-        this.parseParamsWithSchema(params, swapV2Parameters, context);
+        this.parseParamsWithSchema(params, () => swapV2Parameters(settings), context);
 
         if (parsedParams.amountIn <= 0) {
             throw new InvalidAmountError(parsedParams.amountIn);
@@ -166,7 +233,10 @@ export default class SaucerSwapV2ParameterNormaliser {
             parsedParams.tokenIn,
             parsedParams.tokenOut,
             registry,
+            settings,
         );
+
+        const userAmountOutMinimum = this.normaliseMinimumOutput(parsedParams.amountOutMinimum, tokenOut);
 
         const recipient = AccountResolver.resolveAccount(parsedParams.recipientAddress, context, client);
         const recipientAddress = await AccountResolver.getHederaEVMAddress(recipient, mirrorNode);
@@ -187,14 +257,16 @@ export default class SaucerSwapV2ParameterNormaliser {
           tokenOut.evmAddress.toLowerCase() === wrappedHBarEvmAddress.toLowerCase();
 
         const slippageToleranceBps =
-            parsedParams.slippageToleranceBps ?? SAUCER_SWAP_CONFIG.DEFAULT_SLIPPAGE_BPS;
+            parsedParams.slippageToleranceBps ?? defaultSlippageBps(settings);
         const quotedAmountOut = await queryService.getSwapQuote(
             tokenIn.evmAddress,
             tokenOut.evmAddress,
             amountIn,
             poolFeesInHexFormat.toLowerCase(),
         );
-        const { min: amountOutMinimum } = calculateSlippageBounds(quotedAmountOut, slippageToleranceBps);
+        this.assertQuoteMeetsMinimum(quotedAmountOut, userAmountOutMinimum, tokenOut);
+        const { min: quoteFloor } = calculateSlippageBounds(quotedAmountOut, slippageToleranceBps);
+        const amountOutMinimum = quoteFloor > userAmountOutMinimum ? quoteFloor : userAmountOutMinimum;
 
         const exactInputParams = {
             path: routeDataWithFee,
@@ -238,6 +310,7 @@ export default class SaucerSwapV2ParameterNormaliser {
                 recipientAccountId: recipient,
                 feePercent: feeTierToPercent(poolFees),
                 quotedAmountOutBase: quotedAmountOut,
+                userAmountOutMinimumBase: userAmountOutMinimum,
                 amountOutMinimumBase: amountOutMinimum,
                 slippageToleranceBps,
             },

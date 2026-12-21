@@ -3,8 +3,8 @@ export const SAUCER_SWAP_CONFIG = {
   DEFAULT_DEADLINE_SECONDS: 120, // 2 minutes
 
   // Slippage protection (in basis points: 1 bps = 0.01%)
+  // The ceiling is operator configuration: see DEFAULT_MAX_SLIPPAGE_BPS in ./options.
   DEFAULT_SLIPPAGE_BPS: 50, // 0.5%
-  MAX_SLIPPAGE_BPS: 5000, // 50%
 
   // Token metadata sanitization limits
   MAX_TOKEN_SYMBOL_LENGTH: 20,

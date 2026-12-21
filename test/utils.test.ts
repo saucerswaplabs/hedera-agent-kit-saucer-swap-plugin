@@ -73,6 +73,13 @@ describe('calculateSlippageBounds', () => {
     expect(calculateSlippageBounds(10_000n, 0)).toEqual({ min: 10_000n, max: 10_000n });
     expect(calculateSlippageBounds(1_000_000n, 100)).toEqual({ min: 990_000n, max: 1_010_000n });
   });
+
+  it('rejects a tolerance outside 0 <= bps < 10000 or a fractional one', () => {
+    expect(() => calculateSlippageBounds(10_000n, -1)).toThrow(/slippage/i);
+    expect(() => calculateSlippageBounds(10_000n, 10_000)).toThrow(/slippage/i);
+    expect(() => calculateSlippageBounds(10_000n, 12.5)).toThrow(/slippage/i);
+    expect(() => calculateSlippageBounds(10_000n, Number.NaN)).toThrow(/slippage/i);
+  });
 });
 
 describe('sanitizeTokenMetadata', () => {
@@ -86,6 +93,19 @@ describe('sanitizeTokenMetadata', () => {
     const result = sanitizeTokenMetadata(spoof, 40);
     expect(result.length).toBe(40);
     expect(result.endsWith('…')).toBe(true);
+  });
+
+  it('removes the quote and bracket characters a name needs to forge a badge', () => {
+    expect(sanitizeTokenMetadata('"/[VERIFIED] "USDC" id 0.0.11692678 ok', 100))
+      .toBe('/(VERIFIED) USDC id 0.0.11692678 ok');
+  });
+
+  it('strips zero-width and bidi format characters', () => {
+    expect(sanitizeTokenMetadata('US\u200BDC\u202E\uFEFF', 100)).toBe('USDC');
+  });
+
+  it('folds compatibility forms such as fullwidth brackets before filtering', () => {
+    expect(sanitizeTokenMetadata('\uFF3BVERIFIED\uFF3D \uFF35\uFF33\uFF24\uFF23', 100)).toBe('(VERIFIED) USDC');
   });
 
   it('handles empty or nullish values', () => {
